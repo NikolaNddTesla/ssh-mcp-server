@@ -54,6 +54,11 @@ export interface RunningExec {
   close(): void;
 }
 
+export interface LiveStream {
+  readonly closed: boolean;
+  close(): void;
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -248,6 +253,82 @@ export class SshManager {
    * Throws when the channel cannot be opened. A non-zero exit is not an error.
    */
   async startCommand(spec: StartCommandSpec): Promise<RunningExec> {
+    const prep = await this.prepareExec(spec);
+    const stream = await this.openExec(prep.execLine, spec.pty === true);
+
+    const running: RunningExec = {
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      closed: false,
+      error: null,
+      write(data: string) {
+        if (!running.closed) stream.write(data);
+      },
+      close() {
+        if (!running.closed) stream.close();
+      },
+    };
+
+    stream.on('data', (d: Buffer) => { running.stdout += d.toString(); });
+    stream.stderr?.on('data', (d: Buffer) => { running.stderr += d.toString(); });
+    stream.on('close', (code: number | null) => {
+      running.closed = true;
+      running.exitCode = typeof code === 'number' ? code : null;
+    });
+    stream.on('error', (err: Error) => {
+      running.error = err.message;
+    });
+
+    if (prep.initialStdin) stream.write(prep.initialStdin);
+    if (prep.endStdin) stream.end();
+    return running;
+  }
+
+  /**
+   * Start a command and push output as it arrives. Does not keep the full transcript.
+   * Used by the live log window. Throws when the channel cannot be opened.
+   */
+  async startStream(
+    spec: StartCommandSpec,
+    onChunk: (chunk: string, which: 'stdout' | 'stderr') => void,
+    onClose: (info: { exitCode: number | null; error: string | null }) => void,
+  ): Promise<LiveStream> {
+    const prep = await this.prepareExec({ ...spec, pty: false });
+    const stream = await this.openExec(prep.execLine, false);
+    let closed = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let error: string | null = null;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      closed = true;
+      onClose({ exitCode, error });
+    };
+    stream.on('data', (d: Buffer) => onChunk(d.toString(), 'stdout'));
+    stream.stderr?.on('data', (d: Buffer) => onChunk(d.toString(), 'stderr'));
+    stream.on('error', (err: Error) => {
+      error = err.message;
+      try { stream.close(); } catch { /* already closing */ }
+    });
+    stream.on('close', (code: number | null) => {
+      exitCode = typeof code === 'number' ? code : null;
+      settle();
+    });
+    if (prep.initialStdin) stream.write(prep.initialStdin);
+    if (prep.endStdin) stream.end();
+    return {
+      get closed() { return closed; },
+      close() {
+        if (closed) return;
+        closed = true;
+        try { stream.close(); } catch { settle(); }
+      },
+    };
+  }
+
+  private async prepareExec(spec: StartCommandSpec): Promise<{ execLine: string; initialStdin: string; endStdin: boolean }> {
     if (!this.client) throw new Error('Not connected to server');
     const source = spec.script ?? spec.command;
     if (source == null || source === '') throw new Error('command or script is required');
@@ -274,46 +355,19 @@ export class SshManager {
     const stdinParts: string[] = [];
     if (spec.sudo) stdinParts.push(`${spec.sudoPassword}\n`);
     if (spec.stdin) stdinParts.push(spec.stdin);
-    const initialStdin = stdinParts.join('');
     // A PTY stays open so session_write can send the next answer.
     // Without a PTY, close stdin after the provided bytes so readers see EOF.
-    const endStdin = !spec.pty;
+    return { execLine, initialStdin: stdinParts.join(''), endStdin: !spec.pty };
+  }
 
-    const stream = await new Promise<ClientChannel>((resolve, reject) => {
+  private openExec(execLine: string, pty: boolean): Promise<ClientChannel> {
+    return new Promise((resolve, reject) => {
       this.client!.exec(
         execLine,
-        spec.pty ? { pty: { term: 'vt100', cols: 120, rows: 40 } } : {},
+        pty ? { pty: { term: 'vt100', cols: 120, rows: 40 } } : {},
         (err, ch) => (err ? reject(err) : resolve(ch)),
       );
     });
-
-    const running: RunningExec = {
-      stdout: '',
-      stderr: '',
-      exitCode: null,
-      closed: false,
-      error: null,
-      write(data: string) {
-        if (!running.closed) stream.write(data);
-      },
-      close() {
-        if (!running.closed) stream.close();
-      },
-    };
-
-    stream.on('data', (d: Buffer) => { running.stdout += d.toString(); });
-    stream.stderr?.on('data', (d: Buffer) => { running.stderr += d.toString(); });
-    stream.on('close', (code: number | null) => {
-      running.closed = true;
-      running.exitCode = typeof code === 'number' ? code : null;
-    });
-    stream.on('error', (err: Error) => {
-      running.error = err.message;
-    });
-
-    if (initialStdin) stream.write(initialStdin);
-    if (endStdin) stream.end();
-    return running;
   }
 
   private async writeTempScript(content: string): Promise<string> {

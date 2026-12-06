@@ -7,6 +7,7 @@ import fs from 'fs';
 import os from 'os';
 import { ConfigManager } from './config.js';
 import { RunningExec, SshManager, TransferProgress, TransferResult } from './ssh-manager.js';
+import { closeLogWindow, listLogWindows, openLogWindow } from './log-window.js';
 
 // Config file in user home dir to survive builds
 const CONFIG_DIR = path.join(os.homedir(), '.ssh-mcp');
@@ -111,6 +112,9 @@ function newTransferId(): string {
 const server = new McpServer({
   name: 'ssh-mcp-server',
   version: '2.0.0',
+}, {
+  instructions:
+    '当用户要看实时日志、滚动日志、跟踪日志，或提到 tail -f、journalctl -f、docker logs -f 时：先问要不要在本机开一个实时日志窗口，同意后再调用 open_log_window。用户已经明确要求开窗口时直接打开。每次调用单独开一个窗口，可以同时开多个。日志在窗口里滚动，不要把正文贴进对话。用户只是要一次性片段，或明确不要窗口时，再用 read_file 或 execute。',
 });
 
 // ── Utility Functions ──────────────────────────────────────────────
@@ -348,7 +352,8 @@ server.tool(
     'If the process is still running at timeout (or a PTY has printed a prompt and gone quiet), the result has waiting:true and session_id. Continue with session_write, session_read and session_close. ' +
     'background:true returns task_id immediately; poll it with transfer_status. ' +
     'sudo:true runs the command under sudo -S using the password already saved for this server. Do not put that password in command or stdin. With sudo:true and pty:true, stdin is only the program input (for example the new password for passwd). ' +
-    'username logs in as another user on the same host with the saved secret. Each call is a new shell; pass cwd when you need a directory. lc_c defaults to true (LC_ALL=C).',
+    'username logs in as another user on the same host with the saved secret. Each call is a new shell; pass cwd when you need a directory. lc_c defaults to true (LC_ALL=C). ' +
+    'When the user wants to watch a live log (实时日志, tail -f), ask first and use open_log_window after they agree. Do not follow logs here.',
   {
     server_id: serverIdParam,
     command: z.string().optional().describe('Shell command. Newlines are preserved. Ignored when script is set'),
@@ -476,6 +481,119 @@ server.tool(
   },
 );
 
+// ── Live log windows ─────────────────────────────────────────────
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+server.tool(
+  'open_log_window',
+  'Open a separate live log window on this computer. Log lines stay in the window and are not returned here. Each call opens its own window, and several can stay open together. ' +
+    'When the user wants to watch live logs (实时日志, 滚动日志, 跟踪日志, tail -f, journalctl -f, docker logs -f), ask whether to open a window before calling this. ' +
+    'If they already asked you to open the window, call it directly. Do not follow logs with execute or read_file unless they want a one-shot snippet or said no to the window.',
+  {
+    server_id: serverIdParam,
+    remote_path: z.string().optional().describe('Remote log file. Followed with tail -n <lines> -F. Ignored when command is set'),
+    command: z.string().optional().describe('Follow command instead of a file, for example journalctl -f -u nginx or docker logs -f --tail 100 app'),
+    lines: z.number().int().optional().default(200).describe('Existing lines to show before following a file. Default 200, max 2000. Ignored when command is set'),
+    title: z.string().optional().describe('Window title. Defaults to the file name or the command'),
+    sudo: z.boolean().optional().describe('Run under sudo -S with the password saved on this server'),
+    username: z.string().optional().describe('SSH user for this follow. Same host and saved secret as server_id'),
+  },
+  async ({ server_id, remote_path, command, lines, title, sudo, username }) => {
+    const cmd = command?.trim() ?? '';
+    const file = remote_path?.trim() ?? '';
+    if (!cmd && !file) {
+      return jsonText({ ok: false, error: 'remote_path or command is required', error_kind: 'config' }, true);
+    }
+    const r = await getConnection(server_id, username);
+    if ('error' in r) return jsonText({ ok: false, error: r.error, error_kind: r.error_kind }, true);
+    const { ssh } = r;
+    const saved = config.getServer(server_id) ?? ssh.connectedServer;
+    if (sudo && !saved?.password) {
+      return jsonText({ ok: false, error: '这台服务器没有保存口令，无法 sudo', error_kind: 'config' }, true);
+    }
+    const n = Math.min(2000, Math.max(1, lines ?? 200));
+    const follow = cmd || `tail -n ${n} -F -- ${shellQuote(file)}`;
+    const source = cmd || file;
+    const windowTitle = title?.trim()
+      || (cmd ? (cmd.length > 80 ? `${cmd.slice(0, 80)}…` : cmd) : path.posix.basename(file));
+    try {
+      const opened = await openLogWindow({
+        serverId: username ? `${server_id}@@${username}` : server_id,
+        title: windowTitle,
+        source,
+        onStart: async (feed) => {
+          let stopping = false;
+          const running = await ssh.startStream(
+            {
+              command: follow,
+              sudo: sudo === true,
+              sudoPassword: sudo ? saved?.password : undefined,
+              lcC: true,
+            },
+            (chunk, which) => feed.ingest(chunk, which),
+            (info) => {
+              if (stopping) feed.finish('closed', null, info.exitCode, true);
+              else feed.finish(info.error ? 'error' : 'closed', info.error, info.exitCode, false);
+            },
+          );
+          return {
+            stop() {
+              stopping = true;
+              running.close();
+            },
+          };
+        },
+      });
+      const note = opened.launched
+        ? '窗口已在本机打开。日志在窗口里滚动，这里不会返回日志正文。'
+        : `跟踪已开始，但窗口没有自动弹出。让用户打开 ${opened.url}`;
+      return jsonText({
+        ok: true,
+        window_id: opened.id,
+        title: windowTitle,
+        server_id,
+        source,
+        url: opened.url,
+        window_opened: opened.launched,
+        mode: opened.mode,
+        ...(opened.launchError ? { launch_error: opened.launchError } : {}),
+        note,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return jsonText({ ok: false, error: message, error_kind: 'channel' }, true);
+    }
+  },
+);
+
+server.tool(
+  'list_log_windows',
+  'List live log windows open on this computer. Does not return log lines.',
+  {},
+  async () => {
+    const windows = listLogWindows();
+    if (windows.length === 0) return text('No live log windows');
+    return jsonText({ ok: true, windows });
+  },
+);
+
+server.tool(
+  'close_log_window',
+  'Stop a live log window and close it. Leave window_id empty to close every open log window.',
+  {
+    window_id: z.string().optional().describe('window_id from open_log_window. Leave empty to close all'),
+  },
+  async ({ window_id }) => {
+    const result = closeLogWindow(window_id);
+    if (result.missing) return jsonText({ ok: false, error: `Window not found: ${result.missing}` }, true);
+    if (result.closed.length === 0) return text('No live log windows');
+    return jsonText({ ok: true, closed: result.closed });
+  },
+);
+
 // ── File Operations ──────────────────────────────────────────────
 
 server.tool(
@@ -501,7 +619,7 @@ server.tool(
 
 server.tool(
   'read_file',
-  'Read remote file content (supports line range, suitable for logs and config files)',
+  'Read remote file content (supports line range, suitable for logs and config files). One-shot read. When the user wants to watch a live log, ask first and use open_log_window.',
   {
     server_id: serverIdParam,
     remote_path: z.string().describe('Remote file path'),
