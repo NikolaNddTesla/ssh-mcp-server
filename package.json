@@ -1,7 +1,7 @@
 {
   "name": "@nl4ever/sshmcp",
-  "version": "2.3.0",
-  "mcpName": "io.github.nikolanddtesla/sshmcp",
+  "version": "2.4.0",
+  "mcpName": "io.github.NikolaNddTesla/sshmcp",
   "description": "SSH MCP Server — Let AI manage remote servers via SSH with zero-token SFTP file transfer, proxy support, and multi-server management using Model Context Protocol",
   "keywords": [
     "mcp",
@@ -21,7 +21,6 @@
     "file-transfer",
     "server-management"
   ],
-  "mcpName": "io.github.NikolaNddTesla/sshmcp",
   "author": "NikolaNddTesla",
   "license": "MIT",
   "homepage": "https://github.com/NikolaNddTesla/ssh-mcp-server#readme",
