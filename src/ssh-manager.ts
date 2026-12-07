@@ -3,7 +3,8 @@ import path from 'path';
 import os from 'os';
 import net from 'net';
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { Client, ClientChannel, ConnectConfig, SFTPWrapper } from 'ssh2';
 import { SocksClient } from 'socks';
 import { ServerConfig, ProxyConfig } from './types.js';
@@ -26,7 +27,10 @@ export interface TransferProgress {
 }
 
 export type OnProgress = (progress: TransferProgress) => void;
+export type OnPhase = (phase: string) => void;
 
+const execFileAsync = promisify(execFile);
+const TAR_OPTIONS = { timeout: 300_000, windowsHide: true };
 
 export interface StartCommandSpec {
   /** Single-line or multi-line shell. Ignored when script is set. */
@@ -252,7 +256,10 @@ export class SshManager {
    * and quotes reach the remote shell unchanged.
    * Throws when the channel cannot be opened. A non-zero exit is not an error.
    */
-  async startCommand(spec: StartCommandSpec): Promise<RunningExec> {
+  async startCommand(spec: StartCommandSpec, observer?: {
+    output(chunk: string, stream: 'stdout' | 'stderr'): void;
+    finish(error?: string): void;
+  }): Promise<RunningExec> {
     const prep = await this.prepareExec(spec);
     const stream = await this.openExec(prep.execLine, spec.pty === true);
 
@@ -270,14 +277,24 @@ export class SshManager {
       },
     };
 
-    stream.on('data', (d: Buffer) => { running.stdout += d.toString(); });
-    stream.stderr?.on('data', (d: Buffer) => { running.stderr += d.toString(); });
+    stream.on('data', (d: Buffer) => {
+      const chunk = d.toString();
+      running.stdout += chunk;
+      observer?.output(chunk, 'stdout');
+    });
+    stream.stderr?.on('data', (d: Buffer) => {
+      const chunk = d.toString();
+      running.stderr += chunk;
+      observer?.output(chunk, 'stderr');
+    });
     stream.on('close', (code: number | null) => {
       running.closed = true;
       running.exitCode = typeof code === 'number' ? code : null;
+      observer?.finish(running.error ?? (code === 0 ? undefined : typeof code === 'number' ? `退出码 ${code}` : 'SSH 通道关闭，未收到退出码'));
     });
     stream.on('error', (err: Error) => {
       running.error = err.message;
+      observer?.finish(err.message);
     });
 
     if (prep.initialStdin) stream.write(prep.initialStdin);
@@ -402,12 +419,13 @@ export class SshManager {
     });
   }
 
-  async uploadFile(localPath: string, remotePath: string, onProgress?: OnProgress, skipSame?: boolean): Promise<TransferResult> {
+  async uploadFile(localPath: string, remotePath: string, onProgress?: OnProgress, skipSame?: boolean, onPhase?: OnPhase): Promise<TransferResult> {
     const stat = fs.statSync(localPath);
 
     // MD5 dedup: skip if local and remote are identical
     if (skipSame) {
-      const localMd5 = this.computeLocalMd5(localPath);
+      onPhase?.('校验文件');
+      const localMd5 = await this.computeLocalMd5(localPath);
       const remoteMd5 = await this.computeRemoteMd5(remotePath);
       if (localMd5 && remoteMd5 && localMd5 === remoteMd5) {
         return { bytes: 0, files: 1, elapsed: 0, speed: 0, skipped: true };
@@ -415,6 +433,7 @@ export class SshManager {
     }
 
     const sftp = await this.getSftp();
+    onPhase?.('正在上传');
     const start = Date.now();
     await new Promise<void>((resolve, reject) => {
       sftp.fastPut(localPath, remotePath, {
@@ -428,7 +447,7 @@ export class SshManager {
     return { bytes: stat.size, files: 1, elapsed, speed: elapsed > 0 ? stat.size / (elapsed / 1000) : 0 };
   }
 
-  async downloadFile(remotePath: string, localPath: string, onProgress?: OnProgress): Promise<TransferResult> {
+  async downloadFile(remotePath: string, localPath: string, onProgress?: OnProgress, onPhase?: OnPhase): Promise<TransferResult> {
     const sftp = await this.getSftp();
     // Auto-create local parent directory
     const dir = path.dirname(localPath);
@@ -439,6 +458,7 @@ export class SshManager {
       sftp.stat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)));
     });
 
+    onPhase?.('正在下载');
     const start = Date.now();
     await new Promise<void>((resolve, reject) => {
       sftp.fastGet(remotePath, localPath, {
@@ -456,8 +476,9 @@ export class SshManager {
    * Upload directory: local tar.gz → SFTP upload → remote extract → cleanup.
    * Much faster than per-file upload, especially for many small files.
    */
-  async uploadDirectory(localDir: string, remoteDir: string, onProgress?: OnProgress, skipSame?: boolean): Promise<TransferResult> {
-    const allFiles = this.listFiles(localDir);
+  async uploadDirectory(localDir: string, remoteDir: string, onProgress?: OnProgress, skipSame?: boolean, onPhase?: OnPhase): Promise<TransferResult> {
+    onPhase?.('扫描本地目录');
+    const allFiles = await this.listFiles(localDir);
     const start = Date.now();
 
     let filesToUpload = allFiles;
@@ -467,11 +488,12 @@ export class SshManager {
 
     // MD5 dedup: only upload changed files, also find remote-only files
     if (skipSame && allFiles.length > 0) {
+      onPhase?.('比较文件');
       const remoteMd5Map = await this.getRemoteMd5Map(remoteDir);
       if (remoteMd5Map) {
         filesToUpload = [];
         for (const relPath of allFiles) {
-          const localMd5 = this.computeLocalMd5(path.join(localDir, relPath));
+          const localMd5 = await this.computeLocalMd5(path.join(localDir, relPath));
           const remoteMd5 = remoteMd5Map.get(relPath);
           if (localMd5 && remoteMd5 && localMd5 === remoteMd5) {
             skippedCount++;
@@ -502,34 +524,36 @@ export class SshManager {
     const remoteTar = `/tmp/${tmpName}`;
 
     try {
+      onPhase?.('本地打包');
       if (skipSame && filesToUpload.length < allFiles.length) {
         // Write file list, only pack changed files
         const listFile = path.join(os.tmpdir(), `sshmcp_filelist_${Date.now()}.txt`);
         fs.writeFileSync(listFile, filesToUpload.join('\n'), 'utf-8');
         try {
-          execSync(`tar -czf "${tmpLocal}" -C "${localDir}" -T "${listFile}"`, {
-            stdio: 'pipe', timeout: 300000,
-          });
+          await execFileAsync('tar', ['-czf', tmpLocal, '-C', localDir, '-T', listFile], TAR_OPTIONS);
         } finally {
           try { fs.unlinkSync(listFile); } catch { /* ignore */ }
         }
       } else {
-        this.createTarGz(localDir, tmpLocal);
+        await execFileAsync('tar', ['-czf', tmpLocal, '-C', localDir, '.'], TAR_OPTIONS);
       }
       const tarSize = fs.statSync(tmpLocal).size;
 
       // SFTP upload archive (with progress callback)
       const sftp = await this.getSftp();
+      onPhase?.('正在上传');
+      const transferStart = Date.now();
       await new Promise<void>((resolve, reject) => {
         sftp.fastPut(tmpLocal, remoteTar, {
           step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-            const elapsed = (Date.now() - start) / 1000;
-            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: start });
+            const elapsed = (Date.now() - transferStart) / 1000;
+            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: transferStart });
           } : undefined,
         } as any, (err) => (err ? reject(err) : resolve()));
       });
 
       // Remote extraction
+      onPhase?.('远端解压');
       const { ok, stderr } = await this.execute(
         `mkdir -p ${remoteDir} && tar -xzf ${remoteTar} -C ${remoteDir} && rm -f ${remoteTar}`,
         120000,
@@ -552,33 +576,32 @@ export class SshManager {
   }
 
   /** Recursively count files in directory */
-  private countFiles(dir: string): number {
+  private async countFiles(dir: string): Promise<number> {
     let count = 0;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     for (const e of entries) {
-      if (e.isDirectory()) count += this.countFiles(path.join(dir, e.name));
+      if (e.isDirectory()) count += await this.countFiles(path.join(dir, e.name));
       else count++;
     }
     return count;
   }
 
   /** Recursively list all file relative paths in directory */
-  private listFiles(dir: string, base = ''): string[] {
-    const result: string[] = [];
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+  private async listFiles(dir: string, base = '', result: string[] = []): Promise<string[]> {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     for (const e of entries) {
       const rel = base ? `${base}/${e.name}` : e.name;
-      if (e.isDirectory()) result.push(...this.listFiles(path.join(dir, e.name), rel));
+      if (e.isDirectory()) await this.listFiles(path.join(dir, e.name), rel, result);
       else result.push(rel);
     }
     return result;
   }
 
   /** Compute local file MD5 */
-  private computeLocalMd5(filePath: string): string {
+  private async computeLocalMd5(filePath: string): Promise<string> {
     const hash = crypto.createHash('md5');
-    const data = fs.readFileSync(filePath);
-    return hash.update(data).digest('hex');
+    for await (const data of fs.createReadStream(filePath)) hash.update(data);
+    return hash.digest('hex');
   }
 
   /** Compute remote file MD5 (returns null if file doesn't exist) */
@@ -607,15 +630,6 @@ export class SshManager {
     return map;
   }
 
-  /** Create tar.gz using system tar command (cross-platform) */
-  private createTarGz(sourceDir: string, outputPath: string): void {
-    // Use -C to switch into source dir, pack '.' so contents extract directly into target
-    execSync(`tar -czf "${outputPath}" -C "${sourceDir}" .`, {
-      stdio: 'pipe',
-      timeout: 300000,  // 5 min timeout
-    });
-  }
-
   async readFile(remotePath: string, offset = 0, limit?: number): Promise<{ content: string; totalLines: number; readLines: number }> {
     const sftp = await this.getSftp();
     const data = await new Promise<string>((resolve, reject) => {
@@ -631,7 +645,7 @@ export class SshManager {
     return { content: sliced.join('\n'), totalLines, readLines: sliced.length };
   }
 
-  async downloadDirectory(remotePath: string, localPath: string, onProgress?: OnProgress): Promise<TransferResult> {
+  async downloadDirectory(remotePath: string, localPath: string, onProgress?: OnProgress, onPhase?: OnPhase): Promise<TransferResult> {
     const start = Date.now();
     const tmpName = `sshmcp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.tar.gz`;
     const remoteTar = `/tmp/${tmpName}`;
@@ -639,6 +653,7 @@ export class SshManager {
 
     try {
       // 1. Remote compression
+      onPhase?.('远端打包');
       const { ok, stderr } = await this.execute(
         `tar -czf ${remoteTar} -C "${remotePath}" .`,
         300000,
@@ -650,27 +665,29 @@ export class SshManager {
       const remoteStat = await new Promise<{ size: number }>((resolve, reject) => {
         sftp.stat(remoteTar, (err, stats) => (err ? reject(err) : resolve(stats)));
       });
+      onPhase?.('正在下载');
+      const transferStart = Date.now();
       await new Promise<void>((resolve, reject) => {
         sftp.fastGet(remoteTar, tmpLocal, {
           step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-            const elapsed = (Date.now() - start) / 1000;
-            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: start });
+            const elapsed = (Date.now() - transferStart) / 1000;
+            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: transferStart });
           } : undefined,
         } as any, (err) => (err ? reject(err) : resolve()));
       });
 
       // 3. Cleanup remote temp file
+      onPhase?.('远端清理');
       await this.execute(`rm -f ${remoteTar}`, 5000).catch(() => {});
 
       // 4. Local extraction
+      onPhase?.('本地解压');
       if (!fs.existsSync(localPath)) fs.mkdirSync(localPath, { recursive: true });
-      execSync(`tar -xzf "${tmpLocal}" -C "${localPath}"`, {
-        stdio: 'pipe',
-        timeout: 300000,
-      });
+      await execFileAsync('tar', ['-xzf', tmpLocal, '-C', localPath], TAR_OPTIONS);
 
       // Count files
-      const fileCount = this.countFiles(localPath);
+      onPhase?.('统计文件');
+      const fileCount = await this.countFiles(localPath);
       const elapsed = Date.now() - start;
       return { bytes: remoteStat.size, files: fileCount, elapsed, speed: elapsed > 0 ? remoteStat.size / (elapsed / 1000) : 0 };
     } finally {

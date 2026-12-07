@@ -6,8 +6,9 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { ConfigManager } from './config.js';
-import { RunningExec, SshManager, TransferProgress, TransferResult } from './ssh-manager.js';
+import { OnPhase, OnProgress, RunningExec, SshManager, TransferProgress, TransferResult } from './ssh-manager.js';
 import { closeLogWindow, listLogWindows, openLogWindow } from './log-window.js';
+import { TaskCenter } from './task-center.js';
 
 // Config file in user home dir to survive builds
 const CONFIG_DIR = path.join(os.homedir(), '.ssh-mcp');
@@ -81,6 +82,7 @@ interface TransferTask {
 }
 
 const transfers = new Map<string, TransferTask>();
+const taskCenter = new TaskCenter();
 let transferCounter = 0;
 
 interface ExecTask {
@@ -107,6 +109,48 @@ let sessionCounter = 0;
 
 function newTransferId(): string {
   return `tf_${++transferCounter}`;
+}
+
+function trackTransfer(
+  serverId: string, type: TransferTask['type'], localPath: string, remotePath: string, background: boolean,
+  run: (progress: OnProgress, phase: OnPhase) => Promise<TransferResult>,
+) {
+  const download = type === 'download';
+  const view = taskCenter.begin({
+    kind: download ? 'download' : 'upload',
+    server: serverId,
+    name: (download ? path.posix.basename(remotePath) : path.basename(localPath)) || remotePath,
+    path: download ? `${remotePath} → ${localPath}` : `${localPath} → ${remotePath}`,
+  });
+  const task: TransferTask | null = background ? {
+    id: newTransferId(), serverId, type, localPath, remotePath, status: 'running',
+    progress: null, result: null, error: null, startTime: Date.now(),
+  } : null;
+  if (task) transfers.set(task.id, task);
+  const result = run((progress) => {
+    view.progress(progress);
+    if (task) task.progress = progress;
+  }, view.phase).then(
+    (result) => {
+      view.finish();
+      if (task) {
+        task.result = result;
+        task.status = 'done';
+      }
+      return result;
+    },
+    (error) => {
+      const message = String(error);
+      view.finish(message);
+      if (task) {
+        task.error = message;
+        task.status = 'error';
+      }
+      throw error;
+    },
+  );
+  if (task) void result.catch(() => {});
+  return { id: task?.id, result };
 }
 
 const server = new McpServer({
@@ -377,6 +421,13 @@ server.tool(
     const { ssh } = r;
 
     const saved = config.getServer(server_id) ?? ssh.connectedServer;
+    const view = taskCenter.begin({
+      kind: 'command',
+      server: username ? `${server_id}@@${username}` : server_id,
+      name: display.length > 180 ? display.slice(0, 179) + '…' : display,
+      path: cwd,
+    });
+    view.phase('正在启动');
     let running: RunningExec;
     try {
       running = await ssh.startCommand({
@@ -388,9 +439,11 @@ server.tool(
         lcC: lc_c !== false,
         sudo: sudo === true,
         sudoPassword: sudo ? saved?.password : undefined,
-      });
+      }, view);
+      view.phase('运行中');
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
+      view.finish(message);
       return jsonText({ ok: false, error: message, error_kind: 'channel', command: display }, true);
     }
 
@@ -658,19 +711,15 @@ server.tool(
     const { ssh, label } = r;
     if (!fs.existsSync(local_path)) return text(`Local file not found: ${local_path}`);
 
+    const { id, result } = trackTransfer(server_id, 'upload', local_path, remote_path, async_transfer,
+      (progress, phase) => ssh.uploadFile(local_path, remote_path, progress, skip_same, phase));
     if (async_transfer) {
-      const id = newTransferId();
-      const task: TransferTask = { id, serverId: server_id, type: 'upload', localPath: local_path, remotePath: remote_path, status: 'running', progress: null, result: null, error: null, startTime: Date.now() };
-      transfers.set(id, task);
-      ssh.uploadFile(local_path, remote_path, (p) => { task.progress = p; }, skip_same)
-        .then((res) => { task.status = 'done'; task.result = res; })
-        .catch((e) => { task.status = 'error'; task.error = String(e); });
       const size = fs.statSync(local_path).size;
       return text(`${label}Background upload started: ${id}\n${local_path} → ${remote_path} (${formatSize(size)})${skip_same ? ' [MD5 dedup]' : ''}\nUse transfer_status("${id}") to check progress`);
     }
 
     try {
-      const res = await ssh.uploadFile(local_path, remote_path, undefined, skip_same);
+      const res = await result;
       if (res.skipped) {
         return text(`${label}Skipped (same MD5): ${local_path} → ${remote_path}`);
       }
@@ -697,18 +746,14 @@ server.tool(
     const { ssh, label } = r;
     if (!fs.existsSync(local_path)) return text(`Local directory not found: ${local_path}`);
 
+    const { id, result } = trackTransfer(server_id, 'upload_dir', local_path, remote_path, async_transfer,
+      (progress, phase) => ssh.uploadDirectory(local_path, remote_path, progress, skip_same, phase));
     if (async_transfer) {
-      const id = newTransferId();
-      const task: TransferTask = { id, serverId: server_id, type: 'upload_dir', localPath: local_path, remotePath: remote_path, status: 'running', progress: null, result: null, error: null, startTime: Date.now() };
-      transfers.set(id, task);
-      ssh.uploadDirectory(local_path, remote_path, (p) => { task.progress = p; }, skip_same)
-        .then((res) => { task.status = 'done'; task.result = res; })
-        .catch((e) => { task.status = 'error'; task.error = String(e); });
       return text(`${label}Background directory upload started: ${id}\n${local_path} → ${remote_path}${skip_same ? ' [MD5 dedup]' : ''}\nUse transfer_status("${id}") to check progress`);
     }
 
     try {
-      const res = await ssh.uploadDirectory(local_path, remote_path, undefined, skip_same);
+      const res = await result;
       const skippedInfo = res.skippedFiles ? `, ${res.skippedFiles} unchanged skipped` : '';
       const remoteOnlyInfo = res.remoteOnly?.length
         ? `\n\n⚠️ ${res.remoteOnly.length} files exist on remote but not locally (possibly stale/outdated):\n${res.remoteOnly.slice(0, 20).map(f => `  - ${f}`).join('\n')}${res.remoteOnly.length > 20 ? `\n  ... and ${res.remoteOnly.length - 20} more` : ''}`
@@ -738,18 +783,14 @@ server.tool(
     const { ssh, label } = r;
     const savePath = local_path || path.basename(remote_path);
 
+    const { id, result } = trackTransfer(server_id, 'download', savePath, remote_path, async_transfer,
+      (progress, phase) => ssh.downloadFile(remote_path, savePath, progress, phase));
     if (async_transfer) {
-      const id = newTransferId();
-      const task: TransferTask = { id, serverId: server_id, type: 'download', localPath: savePath, remotePath: remote_path, status: 'running', progress: null, result: null, error: null, startTime: Date.now() };
-      transfers.set(id, task);
-      ssh.downloadFile(remote_path, savePath, (p) => { task.progress = p; })
-        .then((res) => { task.status = 'done'; task.result = res; })
-        .catch((e) => { task.status = 'error'; task.error = String(e); });
       return text(`${label}Background download started: ${id}\n${remote_path} → ${savePath}\nUse transfer_status("${id}") to check progress`);
     }
 
     try {
-      const res = await ssh.downloadFile(remote_path, savePath);
+      const res = await result;
       return text(`${label}Downloaded: ${remote_path} → ${savePath}\n${formatTransferResult(res)}`);
     } catch (e) {
       return text(`${label}Download failed: ${e}`);
@@ -771,18 +812,14 @@ server.tool(
     if ('error' in r) return text(r.error);
     const { ssh, label } = r;
 
+    const { id, result } = trackTransfer(server_id, 'download', local_path, remote_path, async_transfer,
+      (progress, phase) => ssh.downloadDirectory(remote_path, local_path, progress, phase));
     if (async_transfer) {
-      const id = newTransferId();
-      const task: TransferTask = { id, serverId: server_id, type: 'download', localPath: local_path, remotePath: remote_path, status: 'running', progress: null, result: null, error: null, startTime: Date.now() };
-      transfers.set(id, task);
-      ssh.downloadDirectory(remote_path, local_path, (p) => { task.progress = p; })
-        .then((res) => { task.status = 'done'; task.result = res; })
-        .catch((e) => { task.status = 'error'; task.error = String(e); });
       return text(`${label}Background directory download started: ${id}\n${remote_path} → ${local_path}\nUse transfer_status("${id}") to check progress`);
     }
 
     try {
-      const res = await ssh.downloadDirectory(remote_path, local_path);
+      const res = await result;
       return text(`${label}Directory downloaded: ${remote_path} → ${local_path}\n${formatTransferResult(res, `${res.files} files`)}`);
     } catch (e) {
       return text(`${label}Directory download failed: ${e}`);

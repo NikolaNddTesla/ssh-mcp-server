@@ -24,6 +24,8 @@ export interface OpenedLogWindow {
   launchError?: string;
 }
 
+type WindowLaunch = Omit<OpenedLogWindow, 'id' | 'url'> & { close?: () => void };
+
 export interface LogWindowInfo {
   window_id: string;
   server_id: string;
@@ -75,6 +77,7 @@ const byToken = new Map<string, FollowSession>();
 let seqId = 0;
 let httpServer: http.Server | null = null;
 let boundPort = 0;
+let lastProfileSweep = 0;
 
 function stripAnsi(text: string): string {
   return text
@@ -299,7 +302,6 @@ function attachStream(session: FollowSession, req: http.IncomingMessage, res: ht
 
 function ensureHttp(): Promise<number> {
   if (httpServer && boundPort) return Promise.resolve(boundPort);
-  sweepProfiles();
   return new Promise((resolve, reject) => {
     const server = http.createServer(onRequest);
     server.listen(0, '127.0.0.1', () => {
@@ -317,9 +319,12 @@ function profileRoot(): string {
 }
 
 function sweepProfiles() {
+  const now = Date.now();
+  if (now - lastProfileSweep < 3600_000) return;
+  lastProfileSweep = now;
   const root = profileRoot();
   if (!fs.existsSync(root)) return;
-  const cutoff = Date.now() - 24 * 3600 * 1000;
+  const cutoff = now - 24 * 3600 * 1000;
   for (const name of fs.readdirSync(root)) {
     const full = path.join(root, name);
     try {
@@ -365,8 +370,9 @@ function findAppBrowser(): string | null {
   return null;
 }
 
-function launchWindow(url: string, slot: number): { launched: boolean; mode: 'app' | 'browser' | 'none'; launchError?: string } {
+export function launchWindow(url: string, slot: number): WindowLaunch {
   try {
+    sweepProfiles();
     const exe = findAppBrowser();
     if (exe) {
       // A fresh profile per window. Edge keeps a single app window when the profile is already running.
@@ -386,7 +392,7 @@ function launchWindow(url: string, slot: number): { launched: boolean; mode: 'ap
       ], { detached: true, stdio: 'ignore' });
       child.on('error', () => {});
       child.unref();
-      return { launched: true, mode: 'app' };
+      return { launched: true, mode: 'app', close: () => { child.kill(); } };
     }
     openDefault(url);
     return { launched: true, mode: 'browser' };
@@ -459,7 +465,7 @@ export async function openLogWindow(input: {
   const launch = input.launch === false
     ? { launched: false, mode: 'none' as const }
     : launchWindow(url, byId.size - 1);
-  return { id, url, ...launch };
+  return { id, url, launched: launch.launched, mode: launch.mode, launchError: launch.launchError };
 }
 
 export function listLogWindows(): LogWindowInfo[] {
