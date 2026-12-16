@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { ConfigManager } from './config.js';
+import type { ServerConfig } from './types.js';
 import { OnPhase, OnProgress, RunningExec, SshManager, TransferProgress, TransferResult } from './ssh-manager.js';
 import { closeLogWindow, listLogWindows, openLogWindow } from './log-window.js';
 import { TaskCenter } from './task-center.js';
@@ -20,11 +21,14 @@ const config = new ConfigManager(CONFIG_PATH);
 // ── Connection Pool ──────────────────────────────────────────────
 // key: server_id (configured) or "host:port" (temporary)
 const pool = new Map<string, SshManager>();
+type ConnectionResult = { ssh: SshManager; label: string }
+  | { error: string; error_kind: 'auth' | 'connect' | 'config' };
+const connecting = new Map<string, Promise<ConnectionResult>>();
 
 /** Get or auto-establish connection (auto-reconnect on drop).
  *  username switches the SSH login on the same host and reuses the saved secret.
  *  That login is pooled separately so the original session stays up. */
-async function getConnection(server_id: string, username?: string): Promise<{ ssh: SshManager; label: string } | { error: string; error_kind: 'auth' | 'connect' | 'config' }> {
+async function getConnection(server_id: string, username?: string): Promise<ConnectionResult> {
   const saved = config.getServer(server_id);
   const live = pool.get(server_id);
   const base = saved ?? live?.connectedServer ?? null;
@@ -37,16 +41,22 @@ async function getConnection(server_id: string, username?: string): Promise<{ ss
     return { ssh: existing, label: `[${poolKey}] ` };
   }
 
-  // Connection dropped, cleanup stale instance
-  if (existing) {
-    await existing.disconnect().catch(() => {});
-    pool.delete(poolKey);
-  }
-
   if (!base) return { error: `Server not found and no active connection: ${server_id}\nUse add_server to add, or quick_connect for temporary connection.`, error_kind: 'config' };
 
+  // Share one reconnect when several tools encounter the same dead tunnel.
+  const pending = connecting.get(poolKey);
+  if (pending) return pending;
   const s = altUser ? { ...base, id: poolKey, username: username! } : base;
+  const attempt = establishConnection(poolKey, s);
+  connecting.set(poolKey, attempt);
+  try {
+    return await attempt;
+  } finally {
+    connecting.delete(poolKey);
+  }
+}
 
+async function establishConnection(poolKey: string, s: ServerConfig): Promise<ConnectionResult> {
   const proxy = s.proxy ? config.getProxy(s.proxy) ?? undefined : undefined;
   if (s.proxy && !proxy) return { error: `Proxy not found: ${s.proxy}. Use add_proxy to add it first.`, error_kind: 'config' };
 
@@ -155,7 +165,7 @@ function trackTransfer(
 
 const server = new McpServer({
   name: 'ssh-mcp-server',
-  version: '2.0.0',
+  version: '2.5.1',
 }, {
   instructions:
     '当用户要看实时日志、滚动日志、跟踪日志，或提到 tail -f、journalctl -f、docker logs -f 时：先问要不要在本机开一个实时日志窗口，同意后再调用 open_log_window。用户已经明确要求开窗口时直接打开。每次调用单独开一个窗口，可以同时开多个。日志在窗口里滚动，不要把正文贴进对话。用户只是要一次性片段，或明确不要窗口时，再用 read_file 或 execute。',

@@ -69,6 +69,7 @@ function shellQuote(value: string): string {
 
 export class SshManager {
   private client: Client | null = null;
+  private jumpClient: Client | null = null;
   private sftp: SFTPWrapper | null = null;
   public lastError = '';
   /** auth: TCP/SSH up but login rejected. connect: could not open a session. */
@@ -80,52 +81,25 @@ export class SshManager {
 
   async connect(server: ServerConfig, proxy?: ProxyConfig, jumpServer?: ServerConfig): Promise<boolean> {
     await this.disconnect();
+    let sock: net.Socket | undefined;
     try {
-      let sock: net.Socket | undefined;
-
       if (jumpServer) {
-        // Jump host mode: SSH to jump host first, then TCP forward to target
         sock = await this.createJumpSocket(server.host, server.port, jumpServer);
       } else if (proxy) {
-        // SOCKS proxy mode
         sock = await this.createProxySocket(server.host, server.port, proxy);
       }
 
-      const connectCfg = await this.buildConnectConfig(server, sock);
-
-      await new Promise<void>((resolve, reject) => {
-        const c = new Client();
-
-        if (server.keyboardInteractive) {
-          c.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
-            // Auto-respond to all prompts with password (for simple OTP scenarios)
-            const responses = prompts.map(() => server.password ?? '');
-            finish(responses);
-          });
-        }
-
-        c.on('ready', () => { this.client = c; resolve(); });
-        c.on('error', reject);
-        c.connect(connectCfg);
-      });
+      const client = await this.openClient(server, sock);
+      this.client = client;
       this.connectedServer = server;
+      this.lastError = '';
       this.lastErrorKind = '';
-
-      // Listen for disconnect, auto-cleanup state
-      this.client!.on('close', () => {
-        this.sftp = null;
-        this.client = null;
-      });
-      this.client!.on('error', () => {
-        this.sftp = null;
-        this.client = null;
-      });
-
       return true;
     } catch (e) {
+      sock?.destroy();
+      await this.disconnect();
       this.lastError = e instanceof Error ? e.message : String(e);
       this.lastErrorKind = /authentication/i.test(this.lastError) ? 'auth' : 'connect';
-      this.connectedServer = null;
       return false;
     }
   }
@@ -145,6 +119,9 @@ export class SshManager {
       port: server.port,
       username: server.username,
       readyTimeout: 15000,
+      // The jump host can still answer while its route to the target is dead.
+      keepaliveInterval: 10_000,
+      keepaliveCountMax: 3,
       ...(sock ? { sock } : {}),
     };
 
@@ -184,29 +161,85 @@ export class SshManager {
     return socket;
   }
 
-  private async createJumpSocket(host: string, port: number, jump: ServerConfig): Promise<net.Socket> {
-    const jumpClient = new Client();
-    const jumpCfg = await this.buildConnectConfig(jump);
-
-    await new Promise<void>((resolve, reject) => {
-      jumpClient.on('ready', resolve);
-      jumpClient.on('error', reject);
-      jumpClient.connect(jumpCfg);
+  private async openClient(server: ServerConfig, sock?: net.Socket): Promise<Client> {
+    const cfg = await this.buildConnectConfig(server, sock);
+    const client = new Client();
+    if (server.keyboardInteractive) {
+      client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
+        finish(prompts.map(() => server.password ?? ''));
+      });
+    }
+    const ready = new Promise<void>((resolve, reject) => {
+      const lost = (error: Error) => {
+        reject(error);
+        // A delayed close from an old transport must not evict its replacement.
+        if (client === this.client || client === this.jumpClient) this.dropTransport();
+      };
+      client.once('ready', resolve);
+      client.on('error', lost);
+      client.once('close', () => lost(new Error('SSH connection closed')));
+      client.once('end', () => lost(new Error('SSH connection ended')));
+      client.connect(cfg);
     });
+    try {
+      await ready;
+      return client;
+    } catch (error) {
+      client.destroy();
+      throw error;
+    }
+  }
 
-    return new Promise((resolve, reject) => {
-      jumpClient.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
-        if (err) { jumpClient.end(); return reject(err); }
-        // Close jump connection when target stream closes
-        stream.on('close', () => jumpClient.end());
+  private async createJumpSocket(host: string, port: number, jump: ServerConfig): Promise<net.Socket> {
+    const client = await this.openClient(jump);
+    this.jumpClient = client;
+    return this.watch(client, 'SSH forwarding', 15_000, () => new Promise<net.Socket>((resolve, reject) => {
+      client.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
+        if (err) return reject(err);
+        if (this.jumpClient !== client) {
+          stream.destroy();
+          return reject(new Error('Jump connection closed'));
+        }
         resolve(stream as unknown as net.Socket);
       });
+    }));
+  }
+
+  // Bound an individual wait. Progress refreshes the deadline even when the
+  // caller did not request progress notifications. Never replay a timed-out write.
+  private async watch<T>(client: Client, operation: string, ms: number,
+    run: (progress: () => void) => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    let closed: () => void;
+    const failure = new Promise<never>((_, reject) => {
+      closed = () => reject(new Error(operation + ': SSH connection closed'));
+      client.once('close', closed);
+      timer = setTimeout(() => {
+        reject(new Error(operation + ': no progress for ' + ms / 1000 + 's'));
+        if (client === this.client || client === this.jumpClient) this.dropTransport();
+      }, ms);
     });
+    try {
+      return await Promise.race([failure, run(() => timer?.refresh())]);
+    } finally {
+      clearTimeout(timer);
+      timer = undefined;
+      client.off('close', closed!);
+    }
+  }
+
+  private dropTransport(): void {
+    const client = this.client;
+    const jump = this.jumpClient;
+    this.client = this.jumpClient = this.sftp = null;
+    // An ssh2 forwarding channel can wait for a peer close. Destroy the
+    // underlying jump TCP connection too, including on target handshake errors.
+    client?.destroy();
+    jump?.destroy();
   }
 
   async disconnect(): Promise<void> {
-    if (this.sftp) { this.sftp.end(); this.sftp = null; }
-    if (this.client) { this.client.end(); this.client = null; }
+    this.dropTransport();
     this.connectedServer = null;
   }
 
@@ -219,33 +252,29 @@ export class SshManager {
   async execute(command: string, timeoutMs = 30000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     if (!this.client) throw new Error('Not connected to server');
 
+    const deadline = Date.now() + timeoutMs;
+    let stream: ClientChannel;
+    try {
+      stream = await this.openExec(command, false, Math.min(timeoutMs, 20_000));
+    } catch (error) {
+      return { ok: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) };
+    }
     return new Promise((resolve) => {
-      let resolved = false;
       let stdout = '';
       let stderr = '';
-
       const timer = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          resolve({ ok: false, stdout, stderr: `[Timeout] Command exceeded ${timeoutMs / 1000}s` });
-        }
-      }, timeoutMs);
-
-      this.client!.exec(command, (err, stream) => {
-        if (err) {
-          clearTimeout(timer);
-          return resolve({ ok: false, stdout: '', stderr: err.message });
-        }
-
-        stream.on('data', (d: Buffer) => (stdout += d.toString()));
-        stream.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
-        stream.on('close', (code: number) => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timer);
-            resolve({ ok: code === 0, stdout, stderr });
-          }
-        });
+        resolve({ ok: false, stdout, stderr: `[Timeout] Command exceeded ${timeoutMs / 1000}s` });
+        stream.close();
+      }, Math.max(0, deadline - Date.now()));
+      stream.on('data', (d: Buffer) => (stdout += d.toString()));
+      stream.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+      stream.on('error', (error: Error) => {
+        clearTimeout(timer);
+        resolve({ ok: false, stdout, stderr: error.message });
+      });
+      stream.once('close', (code: number) => {
+        clearTimeout(timer);
+        resolve({ ok: code === 0, stdout, stderr });
       });
     });
   }
@@ -377,28 +406,32 @@ export class SshManager {
     return { execLine, initialStdin: stdinParts.join(''), endStdin: !spec.pty };
   }
 
-  private openExec(execLine: string, pty: boolean): Promise<ClientChannel> {
-    return new Promise((resolve, reject) => {
-      this.client!.exec(
+  private openExec(execLine: string, pty: boolean, timeoutMs = 20_000): Promise<ClientChannel> {
+    const client = this.client;
+    if (!client) return Promise.reject(new Error('Not connected to server'));
+    return this.watch(client, 'SSH command channel', timeoutMs, () => new Promise<ClientChannel>((resolve, reject) => {
+      client.exec(
         execLine,
         pty ? { pty: { term: 'vt100', cols: 120, rows: 40 } } : {},
         (err, ch) => (err ? reject(err) : resolve(ch)),
       );
-    });
+    }));
   }
 
   private async writeTempScript(content: string): Promise<string> {
     const name = `sshmcp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.sh`;
     const sftp = await this.getSftp();
-    const tryWrite = (full: string) => new Promise<string>((resolve, reject) => {
+    const client = this.client!;
+    const tryWrite = (full: string) => this.watch(client, 'SFTP script write', 60_000, () => new Promise<string>((resolve, reject) => {
       const ws = sftp.createWriteStream(full, { mode: 0o700 });
       ws.on('error', reject);
       ws.on('close', () => resolve(full));
       ws.end(content);
-    });
+    }));
     try {
       return await tryWrite(`/tmp/${name}`);
     } catch {
+      if (this.client !== client) throw new Error('SSH connection lost writing script');
       const home = await this.execute('printf %s "$HOME"', 5000);
       const dir = (home.stdout || '/tmp').trim() || '/tmp';
       return await tryWrite(`${dir}/${name}`);
@@ -410,13 +443,39 @@ export class SshManager {
   private getSftp(): Promise<SFTPWrapper> {
     if (this.sftp) return Promise.resolve(this.sftp);
     if (!this.client) return Promise.reject(new Error('Not connected to server'));
-    return new Promise((resolve, reject) => {
-      this.client!.sftp((err, sftp) => {
+    const client = this.client;
+    return this.watch(client, 'SFTP channel', 20_000, () => new Promise<SFTPWrapper>((resolve, reject) => {
+      client.sftp((err, sftp) => {
         if (err) return reject(err);
+        if (client !== this.client) {
+          sftp.end();
+          return reject(new Error('SSH connection closed'));
+        }
+        const clear = () => {
+          if (this.sftp === sftp) this.sftp = null;
+        };
+        sftp.once('close', clear);
+        sftp.on('error', clear);
         this.sftp = sftp;
         resolve(sftp);
       });
-    });
+    }));
+  }
+
+  private async transferFile(direction: 'fastGet' | 'fastPut', source: string, destination: string,
+    onProgress?: OnProgress): Promise<number> {
+    const sftp = await this.getSftp();
+    const startTime = Date.now();
+    await this.watch(this.client!, 'SFTP ' + direction, 60_000, progress => new Promise<void>((resolve, reject) => {
+      sftp[direction](source, destination, {
+        step: (transferred: number, _chunk: number, total: number) => {
+          progress();
+          const elapsed = (Date.now() - startTime) / 1000;
+          onProgress?.({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime });
+        },
+      }, err => err ? reject(err) : resolve());
+    }));
+    return Date.now() - startTime;
   }
 
   async uploadFile(localPath: string, remotePath: string, onProgress?: OnProgress, skipSame?: boolean, onPhase?: OnPhase): Promise<TransferResult> {
@@ -432,44 +491,19 @@ export class SshManager {
       }
     }
 
-    const sftp = await this.getSftp();
     onPhase?.('正在上传');
-    const start = Date.now();
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastPut(localPath, remotePath, {
-        step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-          const elapsed = (Date.now() - start) / 1000;
-          onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: start });
-        } : undefined,
-      } as any, (err) => (err ? reject(err) : resolve()));
-    });
-    const elapsed = Date.now() - start;
+    const elapsed = await this.transferFile('fastPut', localPath, remotePath, onProgress);
     return { bytes: stat.size, files: 1, elapsed, speed: elapsed > 0 ? stat.size / (elapsed / 1000) : 0 };
   }
 
   async downloadFile(remotePath: string, localPath: string, onProgress?: OnProgress, onPhase?: OnPhase): Promise<TransferResult> {
-    const sftp = await this.getSftp();
-    // Auto-create local parent directory
     const dir = path.dirname(localPath);
     if (dir && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-    // Get remote file size first
-    const remoteStat = await new Promise<{ size: number }>((resolve, reject) => {
-      sftp.stat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)));
-    });
-
     onPhase?.('正在下载');
-    const start = Date.now();
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastGet(remotePath, localPath, {
-        step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-          const elapsed = (Date.now() - start) / 1000;
-          onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: start });
-        } : undefined,
-      } as any, (err) => (err ? reject(err) : resolve()));
-    });
-    const elapsed = Date.now() - start;
-    return { bytes: remoteStat.size, files: 1, elapsed, speed: elapsed > 0 ? remoteStat.size / (elapsed / 1000) : 0 };
+    const elapsed = await this.transferFile('fastGet', remotePath, localPath, onProgress);
+    const bytes = fs.statSync(localPath).size;
+    return { bytes, files: 1, elapsed, speed: elapsed > 0 ? bytes / (elapsed / 1000) : 0 };
   }
 
   /**
@@ -539,18 +573,8 @@ export class SshManager {
       }
       const tarSize = fs.statSync(tmpLocal).size;
 
-      // SFTP upload archive (with progress callback)
-      const sftp = await this.getSftp();
       onPhase?.('正在上传');
-      const transferStart = Date.now();
-      await new Promise<void>((resolve, reject) => {
-        sftp.fastPut(tmpLocal, remoteTar, {
-          step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-            const elapsed = (Date.now() - transferStart) / 1000;
-            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: transferStart });
-          } : undefined,
-        } as any, (err) => (err ? reject(err) : resolve()));
-      });
+      await this.transferFile('fastPut', tmpLocal, remoteTar, onProgress);
 
       // Remote extraction
       onPhase?.('远端解压');
@@ -632,13 +656,13 @@ export class SshManager {
 
   async readFile(remotePath: string, offset = 0, limit?: number): Promise<{ content: string; totalLines: number; readLines: number }> {
     const sftp = await this.getSftp();
-    const data = await new Promise<string>((resolve, reject) => {
+    const data = await this.watch(this.client!, 'SFTP read', 60_000, progress => new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
       const stream = sftp.createReadStream(remotePath, { encoding: 'utf-8' });
-      stream.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      stream.on('data', (chunk: Buffer) => { progress(); chunks.push(Buffer.from(chunk)); });
       stream.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
       stream.on('error', reject);
-    });
+    }));
     const allLines = data.split('\n');
     const totalLines = allLines.length;
     const sliced = limit ? allLines.slice(offset, offset + limit) : allLines.slice(offset);
@@ -661,20 +685,9 @@ export class SshManager {
       if (!ok) throw new Error(`Remote compression failed: ${stderr}`);
 
       // 2. SFTP download archive
-      const sftp = await this.getSftp();
-      const remoteStat = await new Promise<{ size: number }>((resolve, reject) => {
-        sftp.stat(remoteTar, (err, stats) => (err ? reject(err) : resolve(stats)));
-      });
       onPhase?.('正在下载');
-      const transferStart = Date.now();
-      await new Promise<void>((resolve, reject) => {
-        sftp.fastGet(remoteTar, tmpLocal, {
-          step: onProgress ? (transferred: number, _chunk: number, total: number) => {
-            const elapsed = (Date.now() - transferStart) / 1000;
-            onProgress({ transferred, total, speed: elapsed > 0 ? transferred / elapsed : 0, startTime: transferStart });
-          } : undefined,
-        } as any, (err) => (err ? reject(err) : resolve()));
-      });
+      await this.transferFile('fastGet', remoteTar, tmpLocal, onProgress);
+      const bytes = fs.statSync(tmpLocal).size;
 
       // 3. Cleanup remote temp file
       onPhase?.('远端清理');
@@ -689,7 +702,7 @@ export class SshManager {
       onPhase?.('统计文件');
       const fileCount = await this.countFiles(localPath);
       const elapsed = Date.now() - start;
-      return { bytes: remoteStat.size, files: fileCount, elapsed, speed: elapsed > 0 ? remoteStat.size / (elapsed / 1000) : 0 };
+      return { bytes, files: fileCount, elapsed, speed: elapsed > 0 ? bytes / (elapsed / 1000) : 0 };
     } finally {
       try { fs.unlinkSync(tmpLocal); } catch { /* ignore */ }
     }
@@ -697,16 +710,15 @@ export class SshManager {
 
   async writeFile(remotePath: string, content: string): Promise<void> {
     const sftp = await this.getSftp();
-    return new Promise((resolve, reject) => {
+    return this.watch(this.client!, 'SFTP write', 60_000, () => new Promise<void>((resolve, reject) => {
       sftp.open(remotePath, 'w', (err, handle) => {
         if (err) return reject(err);
         const buf = Buffer.from(content, 'utf-8');
         sftp.write(handle, buf, 0, buf.length, 0, (err2) => {
-          sftp.close(handle, () => {});
-          err2 ? reject(err2) : resolve();
+          sftp.close(handle, err3 => (err2 || err3) ? reject(err2 || err3) : resolve());
         });
       });
-    });
+    }));
   }
 
 }

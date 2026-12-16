@@ -186,6 +186,10 @@ AI: add_server(server_id="bastion", name="Bastion", host="bastion.example.com", 
 AI: add_server(server_id="internal", name="Internal DB", host="10.0.0.5", username="dbadmin", password="***", jump_host="bastion")
 ```
 
+Both SSH connections send keepalives at 10-second intervals. After three unanswered probes, the next check closes the tunnel, typically after about 40 seconds. Concurrent calls share a single reconnect on the next request.
+
+Opening a forwarded channel has a 15-second timeout. Command and SFTP channels have a 20-second opening timeout. Uploads and downloads time out after 60 seconds without progress. These timeouts close the shared connection and interrupt other tasks using it. Check the remote state before retrying. Commands and writes are never replayed automatically.
+
 ## Config Location
 
 Server and proxy configurations are stored in:

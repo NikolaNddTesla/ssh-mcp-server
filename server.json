@@ -6,12 +6,12 @@
     "url": "https://github.com/NikolaNddTesla/ssh-mcp-server",
     "source": "github"
   },
-  "version": "1.2.1",
+  "version": "2.5.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@nl4ever/sshmcp",
-      "version": "1.2.1",
+      "version": "2.5.1",
       "transport": {
         "type": "stdio"
       }

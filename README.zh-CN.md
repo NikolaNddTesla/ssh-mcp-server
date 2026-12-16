@@ -186,6 +186,10 @@ AI: add_server(server_id="bastion", name="堡垒机", host="bastion.example.com"
 AI: add_server(server_id="internal", name="内网数据库", host="10.0.0.5", username="dbadmin", password="***", jump_host="bastion")
 ```
 
+跳板机和目标机各自每 10 秒发送一次 SSH 保活请求。连续 3 次未收到响应，客户端会在下一次检查时断开整条连接，通常约需 40 秒。下次调用会自动重连。多个并发请求会共用一次重连。
+
+打开跳板转发通道最多等待 15 秒，打开命令或 SFTP 通道最多等待 20 秒。文件上传和下载连续 60 秒没有进展才会超时。这些超时会断开同一连接上的其他任务。已提交的命令和写入不会自动重试，请先确认远端执行结果或文件是否完整。
+
 ## 配置文件位置
 
 服务器和代理配置保存在：

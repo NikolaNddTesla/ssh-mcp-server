@@ -1,6 +1,6 @@
 {
   "name": "@nl4ever/sshmcp",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "mcpName": "io.github.NikolaNddTesla/sshmcp",
   "description": "SSH MCP Server — Let AI manage remote servers via SSH with zero-token SFTP file transfer, proxy support, and multi-server management using Model Context Protocol",
   "keywords": [
@@ -41,6 +41,7 @@
   ],
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test test/ssh-manager.test.mjs",
     "dev": "tsc --watch",
     "preview:logs": "npm run build && node scripts/log-preview.mjs",
     "start": "node dist/index.js",
